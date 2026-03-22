@@ -1,0 +1,118 @@
+From: Wrightty Integration <noreply@wrightty.dev>
+Subject: [PATCH] Add native Wrightty WebSocket JSON-RPC 2.0 server
+
+Adds an optional WebSocket server to Ghostty that exposes the Wrightty
+terminal automation protocol. When enabled, AI agents and automation
+tools can control Ghostty directly—reading screen content, sending input,
+and querying terminal state—without any external bridge process.
+
+Config keys:
+  wrightty-enabled = true      # false by default
+  wrightty-host = 127.0.0.1
+  wrightty-port = 9501
+
+New files:
+  src/wrightty/main.zig        Public API
+  src/wrightty/server.zig      WebSocket + JSON-RPC dispatcher
+  src/wrightty/config.zig      Config struct
+
+Modified files:
+  src/App.zig                  Start/stop the server with the app
+  src/config.zig               Add wrightty sub-config
+  build.zig                    Add -Dwrightty build option
+
+---
+diff --git a/src/App.zig b/src/App.zig
+index xxxxxxx..xxxxxxx 100644
+--- a/src/App.zig
++++ b/src/App.zig
+@@ -1,6 +1,7 @@
+ const App = @This();
+
+ const std = @import("std");
++const wrightty = @import("wrightty/main.zig");
+ const builtin = @import("builtin");
+ const assert = @import("quirks.zig").inlineAssert;
+ const Allocator = std.mem.Allocator;
+@@ -57,6 +58,9 @@ font_grid_set: font.SharedGridSet,
+ last_notification_time: ?std.time.Instant = null,
+ last_notification_digest: u64 = 0,
+
++/// The Wrightty WebSocket server, or null if disabled in config.
++wrightty_server: ?*wrightty.Server = null,
++
+ config_conditional_state: configpkg.ConditionalState,
+ first: bool = true,
+
+@@ -89,10 +93,10 @@ pub fn create(alloc: Allocator) CreateError!*App {
+ }
+
+ pub fn init(
+-    self: *App,
+-    alloc: Allocator,
++    self: *App,
++    alloc: Allocator,
++    config: *const configpkg.Config,
+ ) CreateError!void {
+     var font_grid_set = try font.SharedGridSet.init(alloc);
+     errdefer font_grid_set.deinit();
+
+     self.* = .{
+         .alloc = alloc,
+         .surfaces = .{},
+         .mailbox = .{},
+         .font_grid_set = font_grid_set,
+         .config_conditional_state = .{},
+     };
++
++    // Start the Wrightty server if enabled in config.
++    if (config.wrightty.enabled) {
++        self.wrightty_server = wrightty.Server.init(
++            alloc, self, config.wrightty.host, config.wrightty.port,
++        ) catch |err| blk: {
++            log.warn("failed to start wrightty server: {}", .{err});
++            break :blk null;
++        };
++    }
+ }
+
+@@ -105,6 +113,10 @@ pub fn deinit(self: *App) void {
+     for (self.surfaces.items) |surface| surface.deinit();
+     self.surfaces.deinit(self.alloc);
+
++    // Stop the Wrightty server if it was started.
++    if (self.wrightty_server) |srv| srv.deinit();
++    self.wrightty_server = null;
++
+     assert(self.font_grid_set.count() == 0);
+     self.font_grid_set.deinit();
+ }
+
+---
+diff --git a/src/config.zig b/src/config.zig
+index xxxxxxx..xxxxxxx 100644
+--- a/src/config.zig
++++ b/src/config.zig
+@@ -1,6 +1,7 @@
+ // (near the top of the Config struct fields, after existing fields)
++const WrighttyConfig = @import("wrightty/config.zig").WrighttyConfig;
+
+ // Inside the Config struct:
++/// Wrightty automation protocol settings.
++wrightty: WrighttyConfig = .{},
+
+---
+diff --git a/build.zig b/build.zig
+index xxxxxxx..xxxxxxx 100644
+--- a/build.zig
++++ b/build.zig
+@@ -13,6 +13,11 @@ pub fn build(b: *std.Build) !void {
+     const config = try buildpkg.Config.init(b, appVersion);
++
++    // Wrightty build option
++    const wrightty_enabled = b.option(bool, "wrightty", "Enable the Wrightty WebSocket server (default: true)") orelse true;
++    if (wrightty_enabled) {
++        config.exe_options.addOption(bool, "wrightty", true);
++    }
+
+     // ... rest of build.zig unchanged
