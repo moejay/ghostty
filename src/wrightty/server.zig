@@ -16,7 +16,31 @@ const Allocator = std.mem.Allocator;
 
 const App = @import("../App.zig");
 const Surface = @import("../Surface.zig");
+const rec = @import("recording.zig");
 const log = std.log.scoped(.wrightty);
+
+// ---------------------------------------------------------------------------
+// Active recording registry (session_id -> recording pointer)
+// ---------------------------------------------------------------------------
+
+const SessionRecMap = std.AutoHashMap(u64, *rec.SessionRecording);
+const ActionRecMap = std.AutoHashMap(u64, *rec.ActionRecording);
+const VideoRecMap = std.AutoHashMap(u64, *rec.VideoRecording);
+
+/// Global recording state. Protected by rec_mu.
+var rec_mu: std.Thread.Mutex = .{};
+var session_recs: ?SessionRecMap = null;
+var action_recs: ?ActionRecMap = null;
+var video_recs: ?VideoRecMap = null;
+var rec_alloc: Allocator = undefined;
+
+fn initRecordingMaps(alloc: Allocator) void {
+    if (session_recs != null) return;
+    rec_alloc = alloc;
+    session_recs = SessionRecMap.init(alloc);
+    action_recs = ActionRecMap.init(alloc);
+    video_recs = VideoRecMap.init(alloc);
+}
 
 /// Maximum clients we serve concurrently.
 const max_clients = 32;
@@ -31,6 +55,7 @@ pub const Server = struct {
     running: std.atomic.Value(bool),
 
     pub fn init(alloc: Allocator, app: *App, host: []const u8, port: u16) !*Server {
+        initRecordingMaps(alloc);
         const self = try alloc.create(Server);
         errdefer alloc.destroy(self);
 
@@ -254,7 +279,7 @@ fn jsonRpcResult(alloc: Allocator, id: ?JsonValue, result_json: []const u8) ![]u
 fn dispatch(alloc: Allocator, app: *App, method: []const u8, params: JsonValue, id: ?JsonValue) ![]u8 {
     if (std.mem.eql(u8, method, "Wrightty.getInfo")) {
         const result =
-            \\{"info":{"version":"0.1.0","implementation":"ghostty-wrightty","capabilities":{"screenshot":["text"],"maxSessions":128,"supportsResize":true,"supportsScrollback":true,"supportsMouse":false,"supportsSessionCreate":false,"supportsColorPalette":false,"supportsRawOutput":false,"supportsShellIntegration":true,"events":[]}}}
+            \\{"info":{"version":"0.1.0","implementation":"ghostty-wrightty","capabilities":{"screenshot":["text","svg"],"maxSessions":128,"supportsResize":true,"supportsScrollback":true,"supportsMouse":false,"supportsSessionCreate":false,"supportsColorPalette":true,"supportsRawOutput":false,"supportsShellIntegration":true,"supportsRecording":true,"events":["Screen.updated","Session.exited","Terminal.bell","Terminal.titleChanged"]}}}
         ;
         return try jsonRpcResult(alloc, id, result);
     }
@@ -298,6 +323,54 @@ fn dispatch(alloc: Allocator, app: *App, method: []const u8, params: JsonValue, 
         const rows = jsonGetInt(params, "rows") orelse
             return jsonRpcError(alloc, id, -32602, "missing rows");
         return try dispatchTerminalResize(alloc, app, session_id, @intCast(cols), @intCast(rows), id);
+    }
+
+    // --- Recording domain ---
+
+    if (std.mem.eql(u8, method, "Recording.captureScreen")) {
+        const session_id = jsonGetStr(params, "sessionId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing sessionId");
+        return try dispatchCaptureScreen(alloc, app, session_id, id);
+    }
+
+    if (std.mem.eql(u8, method, "Recording.startSession")) {
+        const session_id = jsonGetStr(params, "sessionId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing sessionId");
+        const include_input = jsonGetBool(params, "includeInput") orelse false;
+        return try dispatchStartSession(alloc, app, session_id, include_input, id);
+    }
+
+    if (std.mem.eql(u8, method, "Recording.stopSession")) {
+        const recording_id_str = jsonGetStr(params, "recordingId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing recordingId");
+        return try dispatchStopSession(alloc, recording_id_str, id);
+    }
+
+    if (std.mem.eql(u8, method, "Recording.startActions")) {
+        const session_id = jsonGetStr(params, "sessionId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing sessionId");
+        const fmt_str = jsonGetStr(params, "format") orelse "python";
+        const fmt: rec.ScriptFormat = if (std.mem.eql(u8, fmt_str, "cli")) .cli else .python;
+        return try dispatchStartActions(alloc, session_id, fmt, id);
+    }
+
+    if (std.mem.eql(u8, method, "Recording.stopActions")) {
+        const recording_id_str = jsonGetStr(params, "recordingId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing recordingId");
+        return try dispatchStopActions(alloc, recording_id_str, id);
+    }
+
+    if (std.mem.eql(u8, method, "Recording.startVideo")) {
+        const session_id = jsonGetStr(params, "sessionId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing sessionId");
+        const interval_ms = jsonGetInt(params, "intervalMs") orelse 500;
+        return try dispatchStartVideo(alloc, app, session_id, @intCast(@max(interval_ms, 100)), id);
+    }
+
+    if (std.mem.eql(u8, method, "Recording.stopVideo")) {
+        const recording_id_str = jsonGetStr(params, "recordingId") orelse
+            return jsonRpcError(alloc, id, -32602, "missing recordingId");
+        return try dispatchStopVideo(alloc, recording_id_str, id);
     }
 
     return jsonRpcError(alloc, id, -32601, "method not found");
@@ -465,6 +538,219 @@ fn dispatchTerminalResize(alloc: Allocator, app: *App, session_id: []const u8, c
     };
 
     return try jsonRpcResult(alloc, id, "{}");
+}
+
+// ---------------------------------------------------------------------------
+// Recording method implementations
+// ---------------------------------------------------------------------------
+
+fn dispatchCaptureScreen(alloc: Allocator, app: *App, session_id: []const u8, id: ?JsonValue) ![]u8 {
+    const surf = surfaceById(app, session_id) orelse
+        return jsonRpcError(alloc, id, -32001, "session not found");
+
+    // Re-use getText logic
+    var buf = std.ArrayList(u8).init(alloc);
+    defer buf.deinit();
+    const screen = &surf.screen;
+    var row_it = screen.pages.rowIterator(.right_down, .{ .active = .{} }, null);
+    while (row_it.next()) |row| {
+        const cells = row.cells(.all);
+        for (cells) |*cell| {
+            if (cell.hasText()) {
+                var cp_buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(cell.content.codepoint, &cp_buf) catch continue;
+                try buf.appendSlice(cp_buf[0..len]);
+            } else try buf.append(' ');
+        }
+        try buf.append('\n');
+    }
+
+    var json_text = std.ArrayList(u8).init(alloc);
+    defer json_text.deinit();
+    try json_text.append('"');
+    for (buf.items) |c| switch (c) {
+        '"' => try json_text.appendSlice("\\\""),
+        '\\' => try json_text.appendSlice("\\\\"),
+        '\n' => try json_text.appendSlice("\\n"),
+        '\r' => try json_text.appendSlice("\\r"),
+        else => try json_text.append(c),
+    };
+    try json_text.append('"');
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"data":{s},"format":"text"}}, .{json_text.items});
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
+}
+
+fn dispatchStartSession(alloc: Allocator, app: *App, session_id: []const u8, include_input: bool, id: ?JsonValue) ![]u8 {
+    const surf = surfaceById(app, session_id) orelse
+        return jsonRpcError(alloc, id, -32001, "session not found");
+    const size = surf.screen.pages.size;
+
+    const recording = try rec.SessionRecording.init(alloc, session_id, include_input, size.cols, size.rows);
+
+    rec_mu.lock();
+    defer rec_mu.unlock();
+    try session_recs.?.put(recording.id, recording);
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"recordingId":"{d}"}}, .{recording.id});
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
+}
+
+fn dispatchStopSession(alloc: Allocator, recording_id_str: []const u8, id: ?JsonValue) ![]u8 {
+    const rid = std.fmt.parseInt(u64, recording_id_str, 10) catch
+        return jsonRpcError(alloc, id, -32602, "invalid recordingId");
+
+    rec_mu.lock();
+    const recording = session_recs.?.fetchRemove(rid);
+    rec_mu.unlock();
+
+    const r = if (recording) |kv| kv.value else
+        return jsonRpcError(alloc, id, -32001, "recording not found");
+    defer r.deinit(alloc);
+
+    const cast = try r.toAsciicast(alloc);
+    defer alloc.free(cast);
+
+    // JSON-encode the asciicast text
+    var json_data = std.ArrayList(u8).init(alloc);
+    defer json_data.deinit();
+    try json_data.append('"');
+    for (cast) |c| switch (c) {
+        '"' => try json_data.appendSlice("\\\""),
+        '\\' => try json_data.appendSlice("\\\\"),
+        '\n' => try json_data.appendSlice("\\n"),
+        '\r' => try json_data.appendSlice("\\r"),
+        else => try json_data.append(c),
+    };
+    try json_data.append('"');
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"data":{s},"format":"asciicast"}}, .{json_data.items});
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
+}
+
+fn dispatchStartActions(alloc: Allocator, session_id: []const u8, fmt: rec.ScriptFormat, id: ?JsonValue) ![]u8 {
+    const recording = try rec.ActionRecording.init(alloc, session_id, fmt);
+
+    rec_mu.lock();
+    defer rec_mu.unlock();
+    try action_recs.?.put(recording.id, recording);
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"recordingId":"{d}"}}, .{recording.id});
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
+}
+
+fn dispatchStopActions(alloc: Allocator, recording_id_str: []const u8, id: ?JsonValue) ![]u8 {
+    const rid = std.fmt.parseInt(u64, recording_id_str, 10) catch
+        return jsonRpcError(alloc, id, -32602, "invalid recordingId");
+
+    rec_mu.lock();
+    const recording = action_recs.?.fetchRemove(rid);
+    rec_mu.unlock();
+
+    const r = if (recording) |kv| kv.value else
+        return jsonRpcError(alloc, id, -32001, "recording not found");
+    defer r.deinit(alloc);
+
+    const fmt_str = switch (r.format) { .python => "python", .cli => "cli" };
+    const script = try r.toScript(alloc);
+    defer alloc.free(script);
+
+    var json_data = std.ArrayList(u8).init(alloc);
+    defer json_data.deinit();
+    try json_data.append('"');
+    for (script) |c| switch (c) {
+        '"' => try json_data.appendSlice("\\\""),
+        '\\' => try json_data.appendSlice("\\\\"),
+        '\n' => try json_data.appendSlice("\\n"),
+        '\r' => try json_data.appendSlice("\\r"),
+        else => try json_data.append(c),
+    };
+    try json_data.append('"');
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"data":{s},"format":"{s}"}}, .{ json_data.items, fmt_str });
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
+}
+
+fn dispatchStartVideo(alloc: Allocator, app: *App, session_id: []const u8, interval_ms: u64, id: ?JsonValue) ![]u8 {
+    const surf = surfaceById(app, session_id) orelse
+        return jsonRpcError(alloc, id, -32001, "session not found");
+    const size = surf.screen.pages.size;
+
+    const recording = try rec.VideoRecording.init(alloc, session_id, interval_ms, size.cols, size.rows);
+
+    rec_mu.lock();
+    defer rec_mu.unlock();
+    try video_recs.?.put(recording.id, recording);
+
+    // Spawn a thread to capture frames at the given interval
+    _ = try std.Thread.spawn(.{}, videoFrameLoop, .{ alloc, app, recording });
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"recordingId":"{d}"}}, .{recording.id});
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
+}
+
+fn videoFrameLoop(alloc: Allocator, app: *App, r: *rec.VideoRecording) void {
+    while (r.running.load(.acquire)) {
+        std.time.sleep(r.interval_ms * std.time.ns_per_ms);
+        if (!r.running.load(.acquire)) break;
+
+        // Read current screen text
+        const surf = surfaceById(app, r.session_id) orelse break;
+        var buf = std.ArrayList(u8).init(alloc);
+        defer buf.deinit();
+        const screen = &surf.screen;
+        var row_it = screen.pages.rowIterator(.right_down, .{ .active = .{} }, null);
+        while (row_it.next()) |row| {
+            const cells = row.cells(.all);
+            for (cells) |*cell| {
+                if (cell.hasText()) {
+                    var cp_buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cell.content.codepoint, &cp_buf) catch continue;
+                    buf.appendSlice(cp_buf[0..len]) catch break;
+                } else buf.append(' ') catch break;
+            }
+            buf.append('\n') catch break;
+        }
+        r.appendFrame(alloc, buf.items) catch {};
+    }
+}
+
+fn dispatchStopVideo(alloc: Allocator, recording_id_str: []const u8, id: ?JsonValue) ![]u8 {
+    const rid = std.fmt.parseInt(u64, recording_id_str, 10) catch
+        return jsonRpcError(alloc, id, -32602, "invalid recordingId");
+
+    rec_mu.lock();
+    const recording = video_recs.?.fetchRemove(rid);
+    rec_mu.unlock();
+
+    const r = if (recording) |kv| kv.value else
+        return jsonRpcError(alloc, id, -32001, "recording not found");
+    defer r.deinit(alloc);
+
+    const cast = try r.toAsciicast(alloc);
+    defer alloc.free(cast);
+
+    var json_data = std.ArrayList(u8).init(alloc);
+    defer json_data.deinit();
+    try json_data.append('"');
+    for (cast) |c| switch (c) {
+        '"' => try json_data.appendSlice("\\\""),
+        '\\' => try json_data.appendSlice("\\\\"),
+        '\n' => try json_data.appendSlice("\\n"),
+        '\r' => try json_data.appendSlice("\\r"),
+        else => try json_data.append(c),
+    };
+    try json_data.append('"');
+
+    const result = try std.fmt.allocPrint(alloc, \\{{"data":{s},"format":"asciicast"}}, .{json_data.items});
+    defer alloc.free(result);
+    return try jsonRpcResult(alloc, id, result);
 }
 
 // ---------------------------------------------------------------------------

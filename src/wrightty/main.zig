@@ -22,3 +22,4 @@
 
 pub const Server = @import("server.zig").Server;
 pub const WrighttyConfig = @import("config.zig").WrighttyConfig;
+pub const recording = @import("recording.zig");
